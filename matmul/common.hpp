@@ -88,3 +88,13 @@ inline double median(std::vector<double> values) {
     const std::size_t middle = values.size() / 2;
     return values.size() % 2 ? values[middle] : (values[middle - 1] + values[middle]) / 2;
 }
+
+template <typename T>
+inline sycl::multi_ptr<T, sycl::access::address_space::global_space, sycl::access::decorated::no> make_global_multi_ptr(T *ptr) {
+    return sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(ptr);
+}
+
+template <typename T>
+inline sycl::multi_ptr<T, sycl::access::address_space::local_space, sycl::access::decorated::no> make_local_multi_ptr(T *ptr) {
+    return sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(ptr);
+}
