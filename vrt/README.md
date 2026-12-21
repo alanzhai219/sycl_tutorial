@@ -2,7 +2,8 @@
 
 本示例位于 `/home/gta/workspace/sycl_tutorial/vrt`，包含：
 - `vrt_demo.cpp`：一个寄存器密集型 ESIMD 示例，对比三种 GRF 分配策略的耗时、带宽与正确性。
-- `build_and_run.sh`：一键 JIT 运行及 Xe2（Battlemage）/ Xe3（Panther Lake）AOT 编译脚本。
+- `xe2_grf_gemm_demo.cpp`：完整的 SYCL `joint_matrix`（FP16→FP32 XMX）GEMM 实战示例，在同一程序中对比 `1×1` 基线、`2×2`（128 GRF）、`4×4`（128 GRF 触发 Spill）与 `4×4`（256 GRF / Auto）的实测 TFLOPS。
+- `build_and_run.sh`：一键 JIT 运行、Xe2/Xe3 AOT 编译及 GEMM 示例运行脚本。
 
 ---
 
@@ -69,7 +70,152 @@
 
 ---
 
-## 3. 核心写法
+## 3. 实战编程例子（正反对比）
+
+### 例子 1：SYCL `joint_matrix` GEMM — 按 256 GRF 预算做 `4×4` 寄存器分块
+
+- **反面做法**：每个 SIMD16 `sub_group` 只算 1 个 `8×16` 的 C（8 GRF），甚至额外保留一个全 0 临时矩阵（又占 8 GRF），总 GRF 不足 30 条，A/B 每次 load 零复用。
+- **正面做法**：按 256 GRF 预算让每个 `sub_group` 负责 `TM×TN = 4×4` 个 `8×16` 子块（输出 `32×64`），总占用 `128 + 16 + 32 = 176 GRF`（留 80 GRF 余量，A/B 复用率提升 **4×**）：
+
+```cpp
+#include <sycl/sycl.hpp>
+#include <sycl/ext/oneapi/matrix/matrix.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+
+namespace syclexp  = sycl::ext::oneapi::experimental;
+namespace intelexp = sycl::ext::intel::experimental;
+using namespace sycl::ext::oneapi::experimental::matrix;
+
+struct Gemm256GrfKernel {
+    const sycl::half *a;
+    const sycl::half *b;
+    float *c;
+    std::size_t M, N, K;
+
+    static constexpr std::size_t m_tile = 8, n_tile = 16, k_tile = 16;
+    static constexpr std::size_t TM = 4, TN = 4; // 单 sub-group 算 32x64
+    static constexpr std::size_t sg_size = 16;
+
+    // 显式启用 256 GRF（或换成 intelexp::grf_size_automatic）
+    auto get(syclexp::properties_tag) const {
+        return syclexp::properties{ intelexp::grf_size<256> };
+    }
+
+    [[sycl::reqd_sub_group_size(sg_size)]]
+    void operator()(sycl::nd_item<2> item) const {
+        using a_mat = joint_matrix<sycl::sub_group, sycl::half, use::a, m_tile, k_tile, layout::row_major>;
+        using b_mat = joint_matrix<sycl::sub_group, sycl::half, use::b, k_tile, n_tile, layout::row_major>;
+        using c_mat = joint_matrix<sycl::sub_group, float, use::accumulator, m_tile, n_tile, layout::dynamic>;
+
+        sycl::sub_group sg = item.get_sub_group();
+        const std::size_t sg_row = item.get_global_id(0);
+        const std::size_t sg_col = item.get_global_id(1) / sg_size;
+        const std::size_t row0   = sg_row * (TM * m_tile);
+        const std::size_t col0   = sg_col * (TN * n_tile);
+        if (row0 >= M || col0 >= N) return;
+
+        // 1. 累加器常驻 GRF：16 * 8 = 128 GRF（不保留多余的零矩阵副本）
+        c_mat tile_c[TM][TN];
+        #pragma unroll
+        for (std::size_t m = 0; m < TM; ++m)
+            #pragma unroll
+            for (std::size_t n = 0; n < TN; ++n)
+                joint_matrix_fill(sg, tile_c[m][n], 0.0f);
+
+        // 2. K 循环：tile_a / tile_b 声明在循环内，缩短生命周期
+        for (std::size_t k = 0; k < K; k += k_tile) {
+            a_mat tile_a[TM]; // 16 GRF
+            b_mat tile_b[TN]; // 32 GRF
+
+            #pragma unroll
+            for (std::size_t m = 0; m < TM; ++m)
+                joint_matrix_load(
+                    sg, tile_a[m],
+                    sycl::address_space_cast<sycl::access::address_space::global_space,
+                                             sycl::access::decorated::no>(a + (row0 + m * m_tile) * K + k),
+                    K);
+            #pragma unroll
+            for (std::size_t n = 0; n < TN; ++n)
+                joint_matrix_load(
+                    sg, tile_b[n],
+                    sycl::address_space_cast<sycl::access::address_space::global_space,
+                                             sycl::access::decorated::no>(b + k * N + (col0 + n * n_tile)),
+                    N);
+
+            // 3. 外积发射，避免连续两条 mad 依赖同一个 tile_c[m][n]
+            #pragma unroll
+            for (std::size_t m = 0; m < TM; ++m)
+                #pragma unroll
+                for (std::size_t n = 0; n < TN; ++n)
+                    joint_matrix_mad(sg, tile_c[m][n], tile_a[m], tile_b[n], tile_c[m][n]);
+        }
+
+        // 4. 写回 C
+        #pragma unroll
+        for (std::size_t m = 0; m < TM; ++m)
+            #pragma unroll
+            for (std::size_t n = 0; n < TN; ++n)
+                joint_matrix_store(
+                    sg, tile_c[m][n],
+                    sycl::address_space_cast<sycl::access::address_space::global_space,
+                                             sycl::access::decorated::no>(c + (row0 + m * m_tile) * N + (col0 + n * n_tile)),
+                    N, layout::row_major);
+    }
+};
+```
+
+> Work-Group 建议设多个 sub-group 协作（例如 `local_range = {4, 4 * 16}`，共 16 个 sub-group），不要只设 1 个 sub-group。
+
+---
+
+### 例子 2：ESIMD 压缩寄存器峰值 & 避免动态下标退化到 Scratch
+
+在访存密集型内核中，**稳定跑在 128 GRF（8 线程/XVE）**往往比 256 GRF（4 线程/XVE）更能隐藏内存延迟。
+
+#### 2.1 流式加载压低峰值（对比 `vrt_demo.cpp`）
+
+```cpp
+// ❌ 峰值高（~160-180 GRF）：先把 4 组 va、vb 全部加载进寄存器，与展开后的 v0..v3 生命周期重叠，128 GRF 下必然 spill
+simd<float, VL> va[4], vb[4];
+#pragma unroll
+for (int t = 0; t < 4; ++t) {
+    va[t] = block_load<float, VL>(a + off + t * VL);
+    vb[t] = block_load<float, VL>(b + off + t * VL);
+}
+#pragma unroll
+for (int t = 0; t < 4; ++t) { /* compute */ }
+
+// ✅ 峰值低（~80-95 GRF）：每次只保留 1 组 v0..v3（16 GRF），迭代结束立即释放复用，可稳定跑 128 GRF 零 spill
+#pragma unroll
+for (int t = 0; t < ACC_TILES; ++t) {
+    simd<float, VL> v0 = block_load<float, VL>(a + off + t * VL); // 4 GRF
+    simd<float, VL> v1 = block_load<float, VL>(b + off + t * VL); // 4 GRF
+    simd<float, VL> v2 = v0 * 0.5f + 1.0f;                        // 4 GRF
+    simd<float, VL> v3 = v1 * 0.25f - 0.5f;                       // 4 GRF
+    acc0[t] += v0 * v1;
+    acc1[t] += v0 * v3;
+    acc2[t] += v2 * v1;
+    acc3[t] += v2 * v3;
+}
+```
+
+#### 2.2 避免运行期动态下标访问局部数组
+
+```cpp
+// ❌ 错误：idx 为运行期变量，编译器无法映射到固定 GRF，整个 acc 数组会落入 Scratch Memory！
+int idx = it.get_local_id(0) & 3;
+acc0[idx] += v0 * v1;
+
+// ✅ 正确：编译期常量索引 + #pragma unroll，确保 100% 标量化进 GRF
+#pragma unroll
+for (int t = 0; t < 4; ++t) {
+    acc0[t] += v0 * v1;
+}
+```
+
+---
+
+## 4. 核心写法
 
 ### 方式 A：在内核 functor 中声明 GRF Property（推荐，内核级粒度）
 
@@ -97,7 +243,7 @@ struct my_esimd_kernel {
 
 ---
 
-## 4. 编译、运行与 GRF Spill 验证
+## 5. 编译、运行与 GRF Spill 验证闭环
 
 ```bash
 cd /home/gta/workspace/sycl_tutorial/vrt
@@ -116,3 +262,11 @@ chmod +x build_and_run.sh
 ```bash
 IGC_PrintToConsole=1 IGC_ShaderDumpEnable=1 ./vrt_demo
 ```
+
+根据 IGC 输出的统计结果进行调参决策：
+
+| IGC 报告现象 | 说明 | 调整动作 |
+| :--- | :--- | :--- |
+| `128 GRF` 且 **`spill > 0`** | 寄存器超 128 触发溢出 | ① 缩小 `TM×TN` 或改为流式加载压回 `<100 GRF`；② 或切到 `grf_size<256>` / `grf_size_automatic` |
+| `256 GRF` 且 **`GRF used < 110`** | 没必要开 256 GRF，白白损失一半并发 | 切回 `grf_size<128>`，或增大 `TM×TN` 吃满 180–210 GRF |
+| `256 GRF` 且 **`spill > 0`** | 即使 256 GRF 也不够 | 减小 `TM×TN`（如 `4×4` → `4×3` 或 `2×4`）、关闭双缓冲、减少 `#pragma unroll` 深度 |
